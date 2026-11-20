@@ -26,4 +26,5 @@ nav:
   - Failure and cancellation: decisions/failures.md
   - Operation and limits: decisions/operation.md
   - MCP request timeouts: mcp-timeouts.md
+  - Agent MCP recovery: mcp-recovery.md
   - API reference: reference/

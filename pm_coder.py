@@ -37,6 +37,7 @@ import argparse
 import asyncio
 import difflib
 import io
+import httpx
 import itertools
 import json
 import math
@@ -59,7 +60,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, is_dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, Mapping, Sequence, List
+from typing import Any, AsyncGenerator, Literal, Mapping, NamedTuple, Sequence, List
 from xml.sax.saxutils import escape, quoteattr
 
 from openai import AsyncOpenAI
@@ -75,7 +76,7 @@ from pydantic_ai.messages import (
     TextPart,
     TextPartDelta,
     ThinkingPartDelta,
-    ToolCallPartDelta,
+    ToolCallPartDelta, ToolCallPart, RetryPromptPart,
     UserPromptPart, is_multi_modal_content, ToolReturnPart, ModelMessage, UploadedFile, ImageUrl,
 )
 from pydantic_ai.models import OpenAIChatCompatibleProvider, StreamedResponse
@@ -447,6 +448,7 @@ class SessionStore:
         # so a mid-turn snapshot writes the whole conversation and not just
         # the fragment produced so far.
         self.live_history: list[Any] | None = None
+        self.agent_connection: AgentConnection | None = None
         self.active_stream_path = path / "active-stream.jsonl"
         self._stream_savepoint_counter = itertools.count(1)
         self.last_snapshot = 0.0
@@ -3402,6 +3404,107 @@ class TurnResult:
         return asdict(self)
 
 
+class ConnectionEvent(BaseModel):
+    """One lifecycle receipt without request headers or credentials."""
+
+    event: Literal["connected", "transport_retry", "cleanup_transport_error", "closed"]
+    at: datetime
+    attempt: int = 0
+    error_type: str | None = None
+
+
+@dataclass
+class AgentConnection:
+    """Own the agent context independently of turn output and transcript state.
+
+    Reopening uses the agent's public context methods. It does not replay tools
+    or model turns. Transport-only exit errors are recorded after teardown;
+    cancellation and programming errors propagate.
+    """
+
+    agent: Agent[None, str]
+    events: Path
+    entered: bool = False
+
+    def record(self, event: ConnectionEvent) -> None:
+        with self.events.open("a", encoding="utf-8") as stream:
+            stream.write(event.model_dump_json() + "\n")
+
+    async def open(self) -> None:
+        attempt = 0
+        while True:
+            try:
+                await self.agent.__aenter__()
+            except (httpx.TransportError, RuntimeError) as error:
+                cause = error if isinstance(error, httpx.TransportError) else error.__cause__
+                if not isinstance(cause, httpx.TransportError):
+                    raise
+                attempt += 1
+                self.record(ConnectionEvent(event="transport_retry", at=datetime.now(UTC),
+                                            attempt=attempt, error_type=type(cause).__name__))
+                note(f"MCP connection {type(cause).__name__}; retry {attempt} in {RETRY_DELAY_SECONDS:g}s")
+                await asyncio.sleep(RETRY_DELAY_SECONDS)
+                continue
+            self.entered = True
+            self.record(ConnectionEvent(event="connected", at=datetime.now(UTC)))
+            return
+
+    async def close(self) -> None:
+        if not self.entered:
+            return  # Cancellation during reconnect can leave no entered context.
+        self.entered = False
+        try:
+            await self.agent.__aexit__(None, None, None)
+        except httpx.TransportError as error:
+            self.record(ConnectionEvent(event="cleanup_transport_error", at=datetime.now(UTC),
+                                        error_type=type(error).__name__))
+            note(f"MCP cleanup reported {type(error).__name__}; retained completed turn and tool receipts")
+        self.record(ConnectionEvent(event="closed", at=datetime.now(UTC)))
+
+    async def reconnect(self) -> None:
+        await self.close()
+        await self.open()
+
+
+@asynccontextmanager
+async def connected_agent(agent: Agent[None, str], session: SessionStore) -> AsyncGenerator[Agent[None, str], None]:
+    """Bind one runtime lifecycle owner to the existing on-disk conversation."""
+    connection = AgentConnection(agent, session.path / "agent-connection.jsonl")
+    session.agent_connection = connection
+    try:
+        await connection.open()
+        yield agent
+    finally:
+        try:
+            await connection.close()
+        finally:
+            session.agent_connection = None
+
+
+def interrupted_tool_calls(history: list[ModelMessage]) -> list[ModelMessage]:
+    """Keep call identities and unknown outcomes instead of silently dropping them.
+
+    No tool is replayed here. A subsequent model turn may retry reads, but must
+    reconcile uncertain writes against actual state before repeating them.
+    """
+    pending: dict[str, ToolCallPart] = {}
+    for message in history:
+        for part in message.parts:
+            if isinstance(part, ToolCallPart):
+                pending[part.tool_call_id] = part
+            elif isinstance(part, (ToolReturnPart, RetryPromptPart)):
+                pending.pop(part.tool_call_id, None)
+    if not pending:
+        return history
+    interrupted: list[ToolReturnPart] = []
+    for call in pending.values():
+        interrupted.append(ToolReturnPart(tool_name=call.tool_name, tool_call_id=call.tool_call_id,
+            outcome="interrupted", content="Transport interrupted; the tool outcome is unknown. "
+            "No successful result was received. Read-only calls may be retried. "
+            "Before repeating a write or other external effect, inspect actual state and reconcile its outcome."))
+    return [*history, ModelRequest(parts=interrupted)]
+
+
 def resume_prompt(history: list[Any], fallback: str) -> str | None:
     """What to send next, given a history we are about to retry.
 
@@ -3463,8 +3566,9 @@ async def run_turn(
     them, so no retry re-sends a picture. The history pruner keeps only the
     newest ones (``keep_recent_images``).
 
-    The agent must already be entered (``async with agent``) so MCP servers
-    stay connected across retries instead of reconnecting on every hiccup.
+    Use ``open_session`` or ``open_bash_machine_session`` to own the entered
+    agent. Transport recovery reopens that context while retaining the same
+    conversation. Unanswered tool calls retain explicit interrupted receipts.
     """
     history = session.load_messages()
     next_prompt: str | list[Any] | None = prompt_with_images(prompt, images)
@@ -3510,6 +3614,17 @@ async def run_turn(
             session.save_messages(history)
             if settings.live_test:
                 raise
+
+            if isinstance(exc, httpx.TransportError):
+                history = interrupted_tool_calls(history)
+                session.save_messages(history)
+                if session.agent_connection is None:
+                    raise RuntimeError("Transport recovery requires an entered agent session.") from exc
+                note(f"{type(exc).__name__}; reopening tool connections without replaying completed tools")
+                await session.agent_connection.reconnect()
+                next_prompt = resume_prompt(history, prompt)
+                await asyncio.sleep(RETRY_DELAY_SECONDS)
+                continue
 
             if is_permanent_failure(exc):
                 # Auth, billing, and configuration faults repeat byte-for-byte;
@@ -3630,17 +3745,25 @@ def print_startup(
     print("\n".join(lines), file=sys.stderr, flush=True)
 
 
+class OpenedSession(NamedTuple):
+    """Named runtime handles; existing three-value unpacking remains valid."""
+
+    agent: Agent[None, str]
+    discovery: DiscoveryResult
+    store: SessionStore
+
+
 @asynccontextmanager
 async def open_session(
     settings: Settings,
     *,
     run_id: str | None = None,
     log_root: str | Path = DEFAULT_LOG_ROOT,
-) -> Any:
+) -> AsyncGenerator[OpenedSession, None]:
     """Yield a live (agent, discovery, store) for as many turns as you want.
 
-    The agent is entered once so MCP servers stay connected for the whole
-    session; :func:`run_turn` retries inside that, never around it.
+    Tool connections stay open across turns. A transport failure closes and
+    reopens the agent context while keeping the same transcript and tool receipts.
     """
     discovery = discover_workspace(settings)
     store = SessionStore.open(settings.cwd, run_id, log_root=Path(log_root).expanduser())
@@ -3649,8 +3772,8 @@ async def open_session(
         settings, discovery, store, with_subagent_tool=True, capture_stream=True
     )
     print_startup(settings, discovery, store)
-    async with agent:
-        yield agent, discovery, store
+    async with connected_agent(agent, store):
+        yield OpenedSession(agent, discovery, store)
 
 
 @asynccontextmanager
@@ -3661,7 +3784,7 @@ async def open_bash_machine_session(
     run_id: str | None = None,
     log_root: str | Path = DEFAULT_LOG_ROOT,
     user: str = "user",
-) -> Any:
+) -> AsyncGenerator[OpenedSession, None]:
     """Yield a live (agent, discovery, store) backed by an in-memory BashMachine.
 
     Like :func:`open_session`, but the shell tool routes into ``bash_machine``
@@ -3682,8 +3805,8 @@ async def open_bash_machine_session(
     )
     print_startup(settings, discovery, store)
     note(f"bash-machine: user={user!r}")
-    async with agent:
-        yield agent, discovery, store
+    async with connected_agent(agent, store):
+        yield OpenedSession(agent, discovery, store)
 
 
 async def async_run_auto(

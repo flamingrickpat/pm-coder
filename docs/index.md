@@ -21,6 +21,7 @@ The decision module itself uses Python, Pydantic, and HTTPX.
 | [Operation and limits](decisions/operation.md) | Real deployment, measured limits, and installation |
 | [Generated API](reference/pm_decision.md) | Exact Python objects, signatures, and source |
 | [MCP request timeouts](mcp-timeouts.md) | Native transport deadlines and cancellation boundaries |
+| [Agent MCP recovery](mcp-recovery.md) | Reconnection, interrupted tool receipts, and completed-answer cleanup |
 
 PM's engineering manual records the A02 application receipts.
 Laya is optional.
