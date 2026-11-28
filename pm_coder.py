@@ -56,16 +56,17 @@ import urllib.request
 from urllib.parse import urlsplit
 from abc import ABC, abstractmethod
 from collections import Counter
-from contextlib import asynccontextmanager, suppress
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, is_dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, AsyncGenerator, Literal, Mapping, NamedTuple, Sequence, List
+from typing import Any, AsyncGenerator, Literal, Mapping, NamedTuple, Protocol, Sequence, List
 from xml.sax.saxutils import escape, quoteattr
 
 from openai import AsyncOpenAI
-from pydantic import BaseModel, ConfigDict, Field
-from pydantic_ai import Agent, Tool, UsageLimits, capture_run_messages
+from pydantic import BaseModel, ConfigDict, Field, InstanceOf
+from pydantic.json_schema import SkipJsonSchema
+from pydantic_ai import Agent, RunContext, Tool, UsageLimits, capture_run_messages
 from pydantic_ai.capabilities import ProcessHistory
 from pydantic_ai.mcp import MCPToolset, load_mcp_toolsets
 from pydantic_ai.messages import (
@@ -79,7 +80,7 @@ from pydantic_ai.messages import (
     ToolCallPartDelta, ToolCallPart, RetryPromptPart,
     UserPromptPart, is_multi_modal_content, ToolReturnPart, ModelMessage, UploadedFile, ImageUrl,
 )
-from pydantic_ai.models import OpenAIChatCompatibleProvider, StreamedResponse
+from pydantic_ai.models import Model, ModelRequestParameters, OpenAIChatCompatibleProvider, StreamedResponse
 from pydantic_ai.models.openai import (
     OpenAIChatModel,
     OpenAIChatModelSettings,
@@ -197,6 +198,8 @@ NO_LIMITS = UsageLimits(request_limit=None)
 # CLI; anything not listed is an internal detail and may change.
 __all__ = [
     "DiscoveryResult",
+    "ModelRequestPolicy",
+    "ModelOutputExhausted",
     "PermanentProviderError",
     "SessionStore",
     "Settings",
@@ -640,6 +643,27 @@ class LoggingOpenRouterModel(LoggingOpenAIChatModel, OpenRouterModel):
 # ---------------------------------------------------------------------------
 
 
+class RequestAdmission(Protocol):
+    def slot(self, cancel: threading.Event | None = None) -> AbstractAsyncContextManager[None]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ModelRequestPolicy:
+    """Scheduling and model-output repair limits supplied by an embedding application."""
+
+    admission: RequestAdmission
+    cancel: threading.Event
+    validation_attempts: int
+
+    def __post_init__(self) -> None:
+        if self.validation_attempts < 1:
+            raise ValueError("A decision needs at least one sample.")
+
+
+class ModelOutputExhausted(RuntimeError):
+    """The native turn exhausted its model-output repairs; its tool history remains available."""
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
@@ -658,6 +682,7 @@ class Settings(BaseModel):
     enable_write: bool
     workspace_discovery: bool = True
     live_test: bool = False
+    request_policy: SkipJsonSchema[InstanceOf[ModelRequestPolicy] | None] = Field(default=None, exclude=True, repr=False)
 
 
 def is_openrouter_endpoint(base_url: str) -> bool:
@@ -716,6 +741,7 @@ def build_settings(
     enable_write: bool = True,
     workspace_discovery: bool = True,
     live_test: bool = False,
+    request_policy: ModelRequestPolicy | None = None,
 ) -> Settings:
     """Resolve one runtime configuration, probing the endpoint if needed.
 
@@ -763,6 +789,7 @@ def build_settings(
         enable_write=enable_write,
         workspace_discovery=workspace_discovery,
         live_test=live_test,
+        request_policy=request_policy,
     )
 
 
@@ -1096,12 +1123,12 @@ def make_shell_tool(settings: Settings, session: SessionStore | None = None) -> 
         takes_ctx=False,
         name=backend.kind,
         sequential=True,
-        max_retries=1,
+        max_retries=settings.request_policy.validation_attempts - 1 if settings.request_policy else 1,
         strict=False,
     )
 
 
-def make_bash_machine_tool(machine: Any, user: str) -> Tool[Any]:
+def make_bash_machine_tool(machine: Any, user: str, *, max_retries: int = 1) -> Tool[Any]:
     """Shell tool that routes commands into an in-memory BashMachine.
 
     The BashMachine call is synchronous and serializes on one RLock. No
@@ -1131,7 +1158,7 @@ def make_bash_machine_tool(machine: Any, user: str) -> Tool[Any]:
         takes_ctx=False,
         name="bash",
         sequential=True,
-        max_retries=1,
+        max_retries=max_retries,
         strict=False,
     )
 
@@ -2507,16 +2534,37 @@ class StreamSpoolModel(WrapperModel):
 # ---------------------------------------------------------------------------
 
 
+class ScheduledModel(WrapperModel):
+    """Hold one host slot during a provider response, including consumption of a stream."""
+
+    def __init__(self, model: Model, policy: ModelRequestPolicy) -> None:
+        super().__init__(model)
+        self.policy: ModelRequestPolicy = policy
+
+    async def request(self, messages: list[ModelMessage], model_settings: ModelSettings | None,
+                      model_request_parameters: ModelRequestParameters) -> ModelResponse:
+        async with self.policy.admission.slot(self.policy.cancel):
+            return await self.wrapped.request(messages, model_settings, model_request_parameters)
+
+    @asynccontextmanager
+    async def request_stream(self, messages: list[ModelMessage], model_settings: ModelSettings | None,
+                             model_request_parameters: ModelRequestParameters,
+                             run_context: RunContext[None] | None = None) -> AsyncGenerator[StreamedResponse, None]:
+        async with self.policy.admission.slot(self.policy.cancel):
+            async with self.wrapped.request_stream(messages, model_settings, model_request_parameters, run_context) as stream:
+                yield stream
+
+
 def make_model(
     settings: Settings, label: str, stream_session: SessionStore | None = None,
     *, session: SessionStore | None = None,
-) -> Any:
+) -> Model:
     # The service protocol owns reasoning metadata, not a scenario or alias.
     # Keep local OpenAI-compatible endpoints on their existing adapter.
     hosted = is_openrouter_endpoint(settings.base_url)
     model_type = LoggingOpenRouterModel if hosted else LoggingOpenAIChatModel
     provider_type = OpenRouterProvider if hosted else OpenAIProvider
-    model: Any = model_type(
+    model: Model = model_type(
         settings.model,
         session=session if session is not None else stream_session,
         label=label,
@@ -2533,6 +2581,8 @@ def make_model(
         model = VerboseModel(model, label)
     if stream_session is not None:
         model = StreamSpoolModel(model, stream_session)
+    if settings.request_policy is not None:
+        model = ScheduledModel(model, settings.request_policy)
     return model
 
 
@@ -2609,7 +2659,8 @@ def build_agent(
 ) -> Agent[Any, str]:
     sys_tools = []
     shell_tool = (
-        make_bash_machine_tool(bash_machine, bash_machine_user)
+        make_bash_machine_tool(bash_machine, bash_machine_user,
+                               max_retries=settings.request_policy.validation_attempts - 1 if settings.request_policy else 1)
         if bash_machine is not None
         else make_shell_tool(settings, session)
     )
@@ -2665,7 +2716,7 @@ def build_agent(
             ProcessHistory(keep_recent_images),
             ProcessHistory(loop_alert_injector(session)),
         ],
-        retries=3,
+        retries=settings.request_policy.validation_attempts - 1 if settings.request_policy is not None else 3,
         max_concurrency=1,
     )
 
@@ -3553,7 +3604,8 @@ async def run_turn(
     """Run one prompt to completion. The only place a model turn happens.
 
     Interactive mode calls this once per line the user types; auto mode calls
-    it once and exits. It has no failure it will not absorb:
+    it once and exits. Managed sessions return ModelOutputExhausted when the
+    host's output repair budget is spent. Recoverable failures include:
 
     * out of context -> compact the history and resume from the last tool
       result;
@@ -3573,6 +3625,7 @@ async def run_turn(
     history = session.load_messages()
     next_prompt: str | list[Any] | None = prompt_with_images(prompt, images)
     recoveries = 0
+    invalid_outputs = 0
     started = time.perf_counter()
     session.turn_id = ''.join(random.SystemRandom().choice(string.ascii_uppercase + string.digits) for _ in range(6))
     session.auto_compact_cnt = 0
@@ -3642,6 +3695,10 @@ async def run_turn(
                 continue
 
             if is_model_intelligence_failure(exc):
+                invalid_outputs += 1
+                policy = settings.request_policy
+                if policy is not None and (is_retry_exhaustion(exc) or invalid_outputs >= policy.validation_attempts):
+                    raise ModelOutputExhausted(f"Model output repair exhausted: {exc}") from exc
                 # The model is wedged on output it cannot fix: a generation
                 # the endpoint could not parse, or tool arguments it emitted
                 # byte-identical despite the validation error being fed
@@ -3682,6 +3739,9 @@ async def run_turn(
         if hit_generation_limit(history):
             # The response came back whole enough to parse but stopped
             # mid-thought. Same cause as the raising cases, same cure.
+            invalid_outputs += 1
+            if settings.request_policy and invalid_outputs >= settings.request_policy.validation_attempts:
+                raise ModelOutputExhausted("The model repeatedly reached its output limit.")
             next_prompt = await recover(
                 "response hit the generation limit"
             )
