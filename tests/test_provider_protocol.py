@@ -11,6 +11,10 @@ from openai.types.chat import ChatCompletion
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 from pydantic_ai.models import ModelRequestParameters
 from pm_coder import Settings, is_openrouter_endpoint, make_model
+from pm_coder import build_settings, open_bash_machine_session, open_session
+from pm_bash_machine import BashMachine
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.models.wrapper import WrapperModel
 
 
 def test_captured_reasoning_blocks_survive_saved_history(tmp_path):
@@ -46,3 +50,23 @@ def test_protocol_selection_uses_host_identity():
     assert is_openrouter_endpoint('https://openrouter.ai/api/v1')
     assert not is_openrouter_endpoint('https://openrouter.ai.example.com/api/v1')
     assert not is_openrouter_endpoint('http://127.0.0.1:8080/openrouter.ai')
+
+
+def test_session_owners_close_their_sdk_clients(tmp_path: Path) -> None:
+    settings = build_settings(cwd=tmp_path, model="qwen", base_url="http://127.0.0.1:8080/v1",
+                              api_key="local", context_window=86000, workspace_discovery=False)
+
+    async def check_lifetimes() -> None:
+        sessions = (open_session(settings, run_id="ordinary", log_root=tmp_path),
+                    open_bash_machine_session(settings, BashMachine(), run_id="virtual", log_root=tmp_path))
+        for session in sessions:
+            async with session as opened:
+                model = opened.agent.model
+                while isinstance(model, WrapperModel):
+                    model = model.wrapped
+                assert isinstance(model, OpenAIChatModel)
+                client = model.client
+                assert not client.is_closed()
+            assert client.is_closed()
+
+    asyncio.run(check_lifetimes())

@@ -2594,6 +2594,20 @@ def thinking_body(settings: Settings) -> dict[str, Any]:
     return {}
 
 
+@asynccontextmanager
+async def owned_model_client(agent: Agent[None, str]) -> AsyncGenerator[None, None]:
+    """Close the SDK client created by make_model on its owning event loop."""
+    model = agent.model
+    while isinstance(model, WrapperModel):
+        model = model.wrapped
+    if not isinstance(model, LoggingOpenAIChatModel):
+        raise TypeError("Expected the native model created by pm-coder.")
+    try:
+        yield
+    finally:
+        await model.client.close()
+
+
 @dataclass
 class SnapshotToolset(WrapperToolset[Any]):
     """Persist the in-progress history after a tool call.
@@ -3067,7 +3081,7 @@ async def summarize_text(settings: Settings, text: str, session: SessionStore | 
     limits = context_limits(settings.context_window)
     try:
         agent = build_summary_agent(settings, session)
-        async with agent:
+        async with owned_model_client(agent), agent:
             result = await agent.run(
                 f"<conversation>\n{text}\n</conversation>\n\n" + SUMMARIZATION_PROMPT.replace(
                     "{summary_chars}", str(limits.compact_summary_chars)
@@ -3389,7 +3403,7 @@ async def _subagent_turn(
         bash_machine_user=bash_machine_user,
         extra_instructions=SUBAGENT_ADDENDUM,
     )
-    async with agent:
+    async with owned_model_client(agent), agent:
         with capture_run_messages() as captured:
             try:
                 result = await agent.run(prompt, usage_limits=NO_LIMITS)
@@ -3832,7 +3846,7 @@ async def open_session(
         settings, discovery, store, with_subagent_tool=True, capture_stream=True
     )
     print_startup(settings, discovery, store)
-    async with connected_agent(agent, store):
+    async with owned_model_client(agent), connected_agent(agent, store):
         yield OpenedSession(agent, discovery, store)
 
 
@@ -3865,7 +3879,7 @@ async def open_bash_machine_session(
     )
     print_startup(settings, discovery, store)
     note(f"bash-machine: user={user!r}")
-    async with connected_agent(agent, store):
+    async with owned_model_client(agent), connected_agent(agent, store):
         yield OpenedSession(agent, discovery, store)
 
 
