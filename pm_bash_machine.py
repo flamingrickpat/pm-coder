@@ -134,6 +134,7 @@ class _Content:
 class _User:
     bash: Bash
     cwd: str
+    initial_cwd: str
     exports: str = ""
 
 
@@ -369,7 +370,7 @@ class BashMachine:
                     "HOME": "/home/user",
                 },
             )
-            self._users[name] = _User(bash=bash, cwd=cwd)
+            self._users[name] = _User(bash=bash, cwd=cwd, initial_cwd=cwd)
 
     def exec(self, user: str, command: str, *, strip_output: bool = True) -> BashResult:
         """
@@ -488,7 +489,7 @@ class BashMachine:
                 self._remove_metadata(root)
                 for user in self._users.values():
                     if _under(user.cwd, root):
-                        user.cwd = root
+                        user.cwd = user.initial_cwd
             elif (any(_under(root, parent) for parent in self._readonly_roots)
                   or self._admin.run(f"test -e {target}").exit_code == 0):
                 raise FileExistsError(root)

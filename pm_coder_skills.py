@@ -98,24 +98,36 @@ class SkillLibrary:
         desired = {root / s.name / "SKILL.md": s for s in self.skills}
         # Check the whole update before touching files. The receipt only grants
         # ownership of individual files whose bytes match the prior deployment.
+        current = {}
         for path in previous.keys() | desired.keys():
             _ordinary(path.parent, directory=True)
-            if _ordinary(path) and (
-                path not in previous or sha256(path.read_bytes()).hexdigest() != previous[path]
-            ):
+            if not _ordinary(path):
+                continue
+            digest = sha256(path.read_bytes()).hexdigest()
+            if digest not in previous.get(path, ()):
                 raise FileExistsError(f"Refusing to overwrite an unmanaged skill: {path}")
+            current[path.parent.name] = digest
 
         root.mkdir(parents=True, exist_ok=True)
+        receipt = root.parent / _RECEIPT
+        target = {s.name: s.sha256 for s in self.skills}
+        if current != target:
+            # Atomic file replacement leaves either the old or the new bytes.
+            # Publish both permitted versions first so the next start can
+            # finish an interrupted update, even with a different library.
+            pending = {"version": 1, "files": current, "pending": target}
+            _replace(receipt, json.dumps(pending, sort_keys=True))
         for path, skill in desired.items():
             path.parent.mkdir(exist_ok=True)
-            if previous.get(path) != skill.sha256 or not path.exists():
+            if current.get(skill.name) != target[skill.name]:
                 _replace(path, skill.content)
         for stale in previous.keys() - desired.keys():
+            if stale.parent.name not in current:
+                continue
             stale.unlink(missing_ok=True)
             if stale.parent.is_dir() and not any(stale.parent.iterdir()):
                 stale.parent.rmdir()
-        receipt = {"version": 1, "files": {s.name: s.sha256 for s in self.skills}}
-        _replace(root.parent / _RECEIPT, json.dumps(receipt, sort_keys=True))
+        _replace(receipt, json.dumps({"version": 1, "files": target}, sort_keys=True))
 
 
 def _ordinary(path: Path, *, directory: bool = False) -> bool:
@@ -131,7 +143,7 @@ def _ordinary(path: Path, *, directory: bool = False) -> bool:
     return True
 
 
-def _managed(cwd: Path) -> dict[Path, str]:
+def _managed(cwd: Path) -> dict[Path, set[str]]:
     agents = cwd / ".agents"
     root = agents / "skills"
     for folder in (cwd, agents, root):
@@ -141,14 +153,15 @@ def _managed(cwd: Path) -> dict[Path, str]:
         return {}
     data = json.loads(receipt.read_text(encoding="utf-8"))
     if (not isinstance(data, dict) or data.get("version") != 1
-            or not isinstance(data.get("files"), dict)):
+            or not isinstance(data.get("files"), dict) or not isinstance(data.get("pending", {}), dict)):
         raise ValueError(f"Invalid skill deployment receipt: {receipt}")
-    files = {}
-    for name, digest in data["files"].items():
-        _validate_name(name)
-        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
-            raise ValueError(f"Invalid skill digest: {receipt}")
-        files[root / name / "SKILL.md"] = digest
+    files: dict[Path, set[str]] = {}
+    for hashes in (data["files"], data.get("pending", {})):
+        for name, digest in hashes.items():
+            _validate_name(name)
+            if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+                raise ValueError(f"Invalid skill digest: {receipt}")
+            files.setdefault(root / name / "SKILL.md", set()).add(digest)
     return files
 
 
