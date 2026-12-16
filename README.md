@@ -153,6 +153,9 @@ Other OpenAI-compatible endpoints retain their existing adapter.
 Adapter selection does not depend on model aliases or task instructions.
 
 For OpenRouter, disabled thinking sends `reasoning.enabled=false`.
+Embedding applications can set `ModelRequestPolicy.openrouter_ignore` to a tuple of provider slugs
+or pin one endpoint with `openrouter_provider`. Both native turns and automatic context summaries
+honor this choice independently of the thinking setting. Other hosts receive no OpenRouter routing fields.
 Local endpoints retain `chat_template_kwargs.enable_thinking=false`.
 An enabled thinking setting leaves the provider's default reasoning behavior available.
 

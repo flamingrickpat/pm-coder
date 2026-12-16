@@ -649,15 +649,19 @@ class RequestAdmission(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class ModelRequestPolicy:
-    """Scheduling and model-output repair limits supplied by an embedding application."""
+    """Scheduling, output repair limits and hosted routing supplied by an embedding application."""
 
     admission: RequestAdmission
     cancel: threading.Event
     validation_attempts: int
+    openrouter_provider: str | None = None
+    openrouter_ignore: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.validation_attempts < 1:
             raise ValueError("A decision needs at least one sample.")
+        if self.openrouter_provider and self.openrouter_ignore:
+            raise ValueError("Choose one OpenRouter provider or exclude providers, not both.")
 
 
 class ModelOutputExhausted(RuntimeError):
@@ -2587,11 +2591,19 @@ def make_model(
 
 
 def thinking_body(settings: Settings) -> dict[str, Any]:
+    """Build request fields shared by native tool turns and context summaries."""
+    if not is_openrouter_endpoint(settings.base_url):
+        return {"chat_template_kwargs": {"enable_thinking": False}} if settings.disable_thinking else {}
+    body: dict[str, Any] = {}
     if settings.disable_thinking:
-        if is_openrouter_endpoint(settings.base_url):
-            return {"reasoning": {"enabled": False}}
-        return {"chat_template_kwargs": {"enable_thinking": False}}
-    return {}
+        body["reasoning"] = {"enabled": False}
+    policy = settings.request_policy
+    if policy is not None:
+        if policy.openrouter_provider:
+            body["provider"] = {"only": [policy.openrouter_provider], "allow_fallbacks": False}
+        elif policy.openrouter_ignore:
+            body["provider"] = {"ignore": list(policy.openrouter_ignore)}
+    return body
 
 
 @asynccontextmanager

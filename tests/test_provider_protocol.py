@@ -5,12 +5,14 @@ The separate live file-tool probe establishes real provider execution.
 """
 import asyncio
 import json
+import threading
 from pathlib import Path
 
 from openai.types.chat import ChatCompletion
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 from pydantic_ai.models import ModelRequestParameters
 from pm_coder import Settings, is_openrouter_endpoint, make_model
+from pm_coder import ModelRequestPolicy, thinking_body
 from pm_coder import build_settings, open_bash_machine_session, open_session
 from pm_bash_machine import BashMachine
 from pydantic_ai.models.openai import OpenAIChatModel
@@ -50,6 +52,28 @@ def test_protocol_selection_uses_host_identity():
     assert is_openrouter_endpoint('https://openrouter.ai/api/v1')
     assert not is_openrouter_endpoint('https://openrouter.ai.example.com/api/v1')
     assert not is_openrouter_endpoint('http://127.0.0.1:8080/openrouter.ai')
+
+
+def test_host_policy_routes_native_and_compaction_clients(tmp_path: Path) -> None:
+    class SerialAdmission:
+        def __init__(self) -> None:
+            self.gate = asyncio.Lock()
+
+        def slot(self, cancel: threading.Event | None = None) -> asyncio.Lock:
+            return self.gate
+
+    admission = SerialAdmission()
+    policy = ModelRequestPolicy(admission, threading.Event(), 3, openrouter_ignore=("nextbit",))
+    settings = build_settings(cwd=tmp_path, base_url="https://openrouter.ai/api/v1", model="qwen",
+                              api_key="unused-for-offline-protocol", context_window=86000, workspace_discovery=False,
+                              request_policy=policy, enable_thinking=True)
+    assert thinking_body(settings) == {"provider": {"ignore": ["nextbit"]}}
+    settings.disable_thinking = True
+    assert thinking_body(settings) == {"provider": {"ignore": ["nextbit"]}, "reasoning": {"enabled": False}}
+    settings.request_policy = ModelRequestPolicy(admission, threading.Event(), 3, openrouter_provider="modal/fp8")
+    assert thinking_body(settings)["provider"] == {"only": ["modal/fp8"], "allow_fallbacks": False}
+    settings.base_url = "https://openrouter.ai.example/v1"
+    assert thinking_body(settings) == {"chat_template_kwargs": {"enable_thinking": False}}
 
 
 def test_session_owners_close_their_sdk_clients(tmp_path: Path) -> None:
