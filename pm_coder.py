@@ -64,6 +64,7 @@ from typing import Any, AsyncGenerator, Literal, Mapping, NamedTuple, Protocol, 
 from xml.sax.saxutils import escape, quoteattr
 
 from openai import AsyncOpenAI
+from pm_coder_skills import SkillLibrary, SkillText, managed_skill_files
 from pydantic import BaseModel, ConfigDict, Field, InstanceOf
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_ai import Agent, RunContext, Tool, UsageLimits, capture_run_messages
@@ -204,6 +205,10 @@ __all__ = [
     "SessionStore",
     "Settings",
     "Skill",
+    "SkillLibrary",
+    "SkillText",
+    "make_skill_tools",
+    "skill_instructions",
     "TurnResult",
     "async_run_auto",
     "async_run_auto_with_bash_machine",
@@ -681,6 +686,7 @@ class Settings(BaseModel):
     shell_timeout: int = Field(gt=0)
     disable_thinking: bool
     skill: str | None
+    skill_library: SkipJsonSchema[InstanceOf[SkillLibrary] | None] = Field(default=None, exclude=True, repr=False)
     verbose: bool
     context_window: int = Field(gt=0)
     enable_write: bool
@@ -740,6 +746,7 @@ def build_settings(
     shell_timeout: int = DEFAULT_SHELL_TIMEOUT,
     enable_thinking: bool = True,
     skill: str | None = None,
+    skill_library: SkillLibrary | None = None,
     verbose: bool = False,
     context_window: int = DEFAULT_CONTEXT_WINDOW,
     enable_write: bool = True,
@@ -755,6 +762,8 @@ def build_settings(
     there yet.
     """
     cwd_path = Path(cwd or os.getcwd()).expanduser().resolve()
+    if skill and skill_library is not None:
+        raise ValueError("Choose either an explicit skill_library or a standalone skill.")
     if not cwd_path.is_dir():
         raise ValueError(f"working directory does not exist: {cwd_path}")
     resolved_base_url = (
@@ -788,6 +797,7 @@ def build_settings(
         shell_timeout=shell_timeout,
         disable_thinking=not enable_thinking,
         skill=skill,
+        skill_library=skill_library,
         verbose=verbose,
         context_window=context_window,
         enable_write=enable_write,
@@ -2018,6 +2028,12 @@ def load_skills(cwd: Path) -> tuple[list[Skill], list[str]]:
     for priority, root in enumerate(skill_roots(cwd)):
         if not root.is_dir():
             continue
+        if root.parent.name == ".agents":
+            try:
+                seen_files.update(managed_skill_files(root.parent.parent))
+            except (OSError, ValueError) as exc:
+                errors.append(f"{root}: {exc}")
+                continue
         for skill_file in sorted(root.rglob("SKILL.md")):
             resolved = skill_file.resolve()
             if resolved in seen_files:
@@ -2090,10 +2106,84 @@ def find_skill(skills: list[Skill], reference: str) -> Skill:
     )
 
 
+def skill_instructions(library: SkillLibrary) -> str:
+    """System guidance shared by ordinary agents and embedded tool-only agents."""
+    if not library.skills:
+        return ""
+    sections = [
+        "Check the initial list_skills result before choosing an approach. "
+        "Default skills are already included below. Call load_skill(name) for each other "
+        "relevant guide before doing that work. Use list_skills() to see the catalog again. "
+        "Use exact names. Guides grant no extra tools or permissions. Follow the current task "
+        "and live evidence if a guide's example differs."
+    ]
+    for skill in library.skills:
+        if skill.default:
+            sections.append(f'<default_skill name="{skill.name}">\n{skill.content}\n</default_skill>')
+    return "\n\n".join(sections)
+
+
+def make_skill_tools(settings: Settings, session: SessionStore) -> list[Tool[Any]]:
+    """Bind the allowlist to one transcript. This does not grant filesystem access."""
+    library = settings.skill_library
+    receipt = session.path / "skill-library.json"
+    if receipt.exists():
+        if library is None or json.loads(receipt.read_text(encoding="utf-8")) != library.manifest():
+            raise ValueError(f"Skill library changed for {session.run_id}. Start a new session.")
+    elif library is not None:
+        if session.messages_path.exists() and session.load_messages():
+            raise ValueError(f"Cannot add skills to an existing transcript ({session.run_id}). Start a new session.")
+        atomic_write_bytes(receipt, json.dumps(library.manifest(), ensure_ascii=False, indent=2).encode())
+    if library is None or not library.skills:
+        return []
+
+    def list_skills() -> str:
+        """List allowed skill names and when to use each. Defaults are already in your instructions."""
+        return library.listing()
+
+    def load_skill(name: str) -> str:
+        """Read a full guide using its exact name from list_skills."""
+        try:
+            content = library.load(name)
+        except ValueError as exc:
+            return str(exc)
+        event = {"time": datetime.now(UTC).isoformat(), "name": name, "turn_id": session.turn_id}
+        with (session.path / "skill-loads.jsonl").open("a", encoding="utf-8") as log:
+            log.write(json.dumps(event) + "\n")
+        return content
+
+    return [Tool(list_skills), Tool(load_skill)]
+
+
+# Reserved host call ID. The result is a real catalog, not a model generation.
+_CATALOG_ID = "pmcatalog"
+
+
+def initial_skill_history(library: SkillLibrary | None, prompt: str | list[Any]) -> list[ModelMessage]:
+    if library is None or not library.skills:
+        return []
+    return [
+        ModelRequest(parts=[UserPromptPart(content=prompt)]),
+        ModelResponse(parts=[ToolCallPart(tool_name="list_skills", args={}, tool_call_id=_CATALOG_ID)]),
+        ModelRequest(parts=[ToolReturnPart(tool_name="list_skills", content=library.listing(),
+                                           tool_call_id=_CATALOG_ID)]),
+    ]
+
+
+def has_skill_catalog(history: list[ModelMessage]) -> bool:
+    if len(history) < 3 or not isinstance(history[1], ModelResponse) or not isinstance(history[2], ModelRequest):
+        return False
+    call, result = history[1].parts, history[2].parts
+    return (len(call) == len(result) == 1 and isinstance(call[0], ToolCallPart)
+            and isinstance(result[0], ToolReturnPart)
+            and call[0].tool_name == result[0].tool_name == "list_skills"
+            and call[0].tool_call_id == result[0].tool_call_id == _CATALOG_ID)
+
+
 def discover_workspace(settings: Settings) -> DiscoveryResult:
     if not settings.workspace_discovery:
         return DiscoveryResult([], [], [], "", read_mcp_server_names(settings.mcp_config), None)
-    skills, skill_errors = load_skills(settings.cwd)
+    skills, skill_errors = load_skills(settings.cwd) if settings.skill_library is None else ([], [])
     selected_skill = find_skill(skills, settings.skill) if settings.skill else None
     instruction_files = discover_instruction_files(settings.cwd)
     return DiscoveryResult(
@@ -2136,7 +2226,12 @@ def build_system_prompt(
             "MCP tools are exposed with server prefixes. Use them when the "
             "assigned workflow or project instructions require them."
         )
-    if discovery.selected_skill is not None:
+    if settings.skill_library is not None:
+        skill_block = skill_instructions(settings.skill_library)
+        if settings.skill_library.skills:
+            root = "/work/.agents/skills" if shell_kind_override == "bash-machine" else ".agents/skills"
+            skill_block += f"\nThe same guides are available to read at {root}/<name>/SKILL.md."
+    elif discovery.selected_skill is not None:
         body = discovery.selected_skill.skill_file.read_text(encoding="utf-8")
         skill_block = (
             "A specific skill was selected on the command line. Read and follow "
@@ -2146,7 +2241,8 @@ def build_system_prompt(
             "</selected_skill>"
         )
     else:
-        skill_block = format_skill_index(discovery.skills)
+        skill_block = ("Skills are reusable workflows. If one clearly applies, read its full "
+                       "SKILL.md before using it.\n\n" + format_skill_index(discovery.skills))
     return textwrap.dedent(
         f"""
         You are a local coding agent "pm-coder" operating directly in one agent workspace. 
@@ -2210,9 +2306,6 @@ def build_system_prompt(
         {bash_machine_note}
 
         {mcp_guidance}
-
-        Skills are reusable workflows. If one clearly applies, read its full
-        SKILL.md before using it.
 
         {skill_block}
 
@@ -2682,8 +2775,11 @@ def build_agent(
     extra_instructions: str = "",
     with_subagent_tool: bool = False,
     capture_stream: bool = False,
+    deploy_skills: bool = True,
 ) -> Agent[Any, str]:
-    sys_tools = []
+    sys_tools = make_skill_tools(settings, session)
+    if deploy_skills and settings.skill_library is not None:
+        settings.skill_library.deploy(settings.cwd, bash_machine)
     shell_tool = (
         make_bash_machine_tool(bash_machine, bash_machine_user,
                                max_retries=settings.request_policy.validation_attempts - 1 if settings.request_policy else 1)
@@ -3237,6 +3333,10 @@ async def compact(
     limits = context_limits(settings.context_window)
     stream_path = session.save_stream_savepoint() if session is not None else None
     history = strip_images(list(history))
+    seed = []
+    if has_skill_catalog(history):
+        seed = history[1:3]
+        del history[1:3]
     if not any(isinstance(message, ModelResponse) for message in history):
         raise InputTooLarge("Input way too long, autocompact won't help.")
 
@@ -3263,7 +3363,7 @@ async def compact(
         tail = [ModelResponse(parts=[checkpoint])]
     # Keep the original instructions exact. Everything after them is covered
     # by the consolidated checkpoint, irrespective of synthetic user turns.
-    return [history[0], *tail]
+    return [history[0], *seed, *tail]
 
 
 # ---------------------------------------------------------------------------
@@ -3430,11 +3530,13 @@ async def _subagent_turn(
         bash_machine=bash_machine,
         bash_machine_user=bash_machine_user,
         extra_instructions=SUBAGENT_ADDENDUM,
+        deploy_skills=False,
     )
     async with owned_model_client(agent), agent:
         with capture_run_messages() as captured:
             try:
-                result = await agent.run(prompt, usage_limits=NO_LIMITS)
+                seed = initial_skill_history(settings.skill_library, prompt)
+                result = await agent.run(None if seed else prompt, message_history=seed or None, usage_limits=NO_LIMITS)
             except Exception as exc:
                 # Out of memory or a broken response: the sub-agent stops.
                 # The chat is still worth a summary for the parent.
@@ -3666,6 +3768,10 @@ async def run_turn(
     """
     history = session.load_messages()
     next_prompt: str | list[Any] | None = prompt_with_images(prompt, images)
+    if not history:
+        history = initial_skill_history(settings.skill_library, next_prompt)
+        if history:
+            next_prompt = None
     recoveries = 0
     invalid_outputs = 0
     started = time.perf_counter()
@@ -3834,7 +3940,7 @@ def print_startup(
         f"  model:          {settings.model}",
         f"  shell:          {settings.shell_kind} ({settings.shell_executable})",
         f"  mcp servers:    {', '.join(discovery.mcp_server_names) or 'none configured'}",
-        f"  skills:         {len(discovery.skills)}",
+        f"  skills:         {settings.skill_library.identifier if settings.skill_library else len(discovery.skills)}",
         f"  selected skill: {selected}",
         f"  instructions:   {len(discovery.instruction_files)} file(s)",
         f"  context window: {settings.context_window:,}",

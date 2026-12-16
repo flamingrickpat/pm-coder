@@ -43,6 +43,7 @@ Target: just-bash-py 0.2.1.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import copy
 import os
@@ -50,6 +51,7 @@ import posixpath
 import shlex
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from enum import StrEnum, auto
 from pathlib import Path
@@ -336,6 +338,7 @@ class BashMachine:
         self._lock = threading.RLock()
         self._fs = InMemoryFs()
         self._acl: dict[str, AccessSpec] = {}
+        self._readonly_roots: set[str] = set()
         self._content: dict[str, _Content] = {}
         self._users: dict[str, _User] = {}
 
@@ -454,6 +457,49 @@ class BashMachine:
             for path, content in normalized.items():
                 self._content[path] = _Content(content, binary=False)
                 self._acl[path] = access
+
+    def replace_readonly_texts(self, root: str, files: Mapping[str, str]) -> None:
+        """Publish a host-owned tree of relative files in the in-memory FS.
+
+        A reused machine drops the previous snapshot, including lazy content.
+        Never claim or erase a pre-existing, unrelated workspace directory.
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            # just-bash's synchronous run() patches asyncio process-wide when
+            # called on an event loop. Keep session setup off that loop.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                return pool.submit(self.replace_readonly_texts, root, files).result()
+        if not root.startswith("/") or root.startswith("//") or root == "/" or root != _path(root):
+            raise ValueError(f"Expected an absolute virtual subdirectory: {root}")
+        if any(not name or posixpath.isabs(name) or name != _path(name)
+               or name in (".", "..") or name.startswith("../") for name in files):
+            raise ValueError("Expected relative virtual file names inside the snapshot")
+        with self._lock:
+            target = shlex.quote(root)
+            if root in self._readonly_roots:
+                # Only this machine's own in-memory snapshot can reach this branch.
+                result = self._admin.run(f"rm -rf -- {target}")
+                if result.exit_code != 0:
+                    raise RuntimeError(result.stderr)
+                self._remove_metadata(root)
+                for user in self._users.values():
+                    if _under(user.cwd, root):
+                        user.cwd = root
+            elif (any(_under(root, parent) for parent in self._readonly_roots)
+                  or self._admin.run(f"test -e {target}").exit_code == 0):
+                raise FileExistsError(root)
+            self._readonly_roots.add(root)
+            self._acl[root] = Access.R
+            if files:
+                self.write_texts({f"{root}/{name}": value for name, value in files.items()}, access=Access.R)
+            else:
+                result = self._admin.run(f"mkdir -p -- {target}")
+                if result.exit_code != 0:
+                    raise RuntimeError(result.stderr)
 
     def write_binary(
         self,
@@ -597,11 +643,10 @@ class BashMachine:
 
     def _access(self, path: str, user: str) -> Access:
         spec = self._acl.get(_path(path), Access.RW)
-
-        if isinstance(spec, Access):
-            return spec
-
-        return spec.get(user, spec.get("default", Access.RW))
+        access = spec if isinstance(spec, Access) else spec.get(user, spec.get("default", Access.RW))
+        if access is Access.RW and any(_under(path, root) for root in self._readonly_roots):
+            return Access.R
+        return access
 
     def _remove_metadata(self, root: str) -> None:
         for path in list(self._content):

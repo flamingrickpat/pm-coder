@@ -305,6 +305,42 @@ async def main():
 asyncio.run(main())
 ```
 
+### Explicit skill libraries
+
+Pass a library to `build_settings` or `run_auto` to choose exactly which guides a
+session sees. Use a new run ID when the library changes.
+
+```python
+from pm_coder import SkillLibrary, SkillText, run_auto
+
+library = SkillLibrary("editor", (
+    SkillText("start", "Check the task first.", "Identify the requested audience.", default=True),
+    SkillText("quotes", "Verify quoted material.", "Compare each quote against the source."),
+))
+result = run_auto("Review the draft", cwd=workspace, workspace_discovery=False, skill_library=library)
+```
+
+Default guides go into the instructions. The host inserts an initial
+`list_skills` call and result after the first task, before inference. It uses
+the reserved call ID `pmcatalog` and survives compaction. Agents can call
+`list_skills()` again and `load_skill(name)` by exact name. The functions read
+the original session snapshot. The session records descriptions, defaults
+and content hashes in `skill-library.json` and explicit successful loads in
+`skill-loads.jsonl`. File and shell reads are separate tools.
+
+Ordinary agents get physical copies at `.agents/skills/<name>/SKILL.md`.
+Start a new session to refresh them. The file `.agents/.pm-coder-skills.json`
+identifies prior deployments. Refresh removes stale managed guides and
+stops on conflicting unmanaged files or hand edits. BashMachine agents get
+read-only files under `/work/.agents/skills`. Give simultaneously active
+libraries separate workspaces. A library controls guidance. It cannot
+restrict an existing host shell.
+
+For a custom agent without file access, combine `skill_instructions(library)`
+with your instructions, register `make_skill_tools(settings, store)` and use
+`run_turn`. This path needs no deployment or filesystem tools. Omit
+`skill_library` for the usual standalone discovery behavior.
+
 ## Concurrent sessions
 
 Each session owns its request logs, turn counters, messages, and tool history.
