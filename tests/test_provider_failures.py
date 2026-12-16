@@ -7,10 +7,15 @@ an in-process exception shape, not model inference, to prove the policy.
 """
 import asyncio
 
+import pytest
+from pydantic_ai.exceptions import ModelHTTPError
+
 from pm_coder import (
+    InputTooLarge,
     PermanentProviderError,
     SessionStore,
     Settings,
+    is_context_failure,
     is_permanent_failure,
     run_turn,
 )
@@ -59,6 +64,37 @@ def test_permanent_classifier_covers_auth_billing_and_config():
     assert is_permanent_failure(Exception("Insufficient quota for this model"))
     assert is_permanent_failure(Exception("model `ghost` not found"))
     assert is_permanent_failure(Exception("invalid_request_error: bad field"))
+
+
+def test_llama_prompt_overflow_reaches_compaction_despite_invalid_request_type(tmp_path):
+    error = ModelHTTPError(400, "qwen", {
+        "type": "invalid_request_error",
+        "message": "request exceeds the context window: prompt (131603 tokens) leaves no room "
+                   "to answer in the context (131072); requests are never truncated",
+    })
+    assert is_context_failure(error)
+    assert not is_permanent_failure(error)
+    # A first-turn overflow enters compact(), which has no generated history to shrink.
+    session = SessionStore.open(tmp_path, "overflow", log_root=tmp_path / "logs")
+    with pytest.raises(InputTooLarge):
+        asyncio.run(run_turn(FailingAgent(error), make_settings(tmp_path), session, "unused"))
+
+
+@pytest.mark.parametrize(("status", "message"), [
+    (401, "unauthorized"),
+    (402, "payment required"),
+    (403, "forbidden"),
+    (400, "invalid api key"),
+    (400, "exceeded your current quota"),
+    (400, "billing required for maximum context length"),
+    (400, "model not found"),
+    (400, "unsupported field"),
+    (400, "max_tokens must be positive"),
+    (400, "maximum number of tools exceeded"),
+])
+def test_invalid_requests_that_compaction_cannot_fix_remain_permanent(status: int, message: str):
+    error = ModelHTTPError(status, "qwen", {"type": "invalid_request_error", "message": message})
+    assert is_permanent_failure(error)
 
 
 def test_permanent_classifier_leaves_transient_errors_retryable():

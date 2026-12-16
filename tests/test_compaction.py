@@ -49,11 +49,15 @@ def test_repeated_recovery_preserves_the_same_recent_exchange():
 def test_split_summaries_are_merged_even_below_character_budget(tmp_path, monkeypatch):
     import asyncio
     from types import SimpleNamespace
+    from pydantic_ai.exceptions import ModelHTTPError
     import pm_coder
 
     prompts = []
 
     class SummaryAgent:
+        def __init__(self, settings):
+            self.model = pm_coder.make_model(settings, "summary")
+
         async def __aenter__(self):
             return self
 
@@ -63,13 +67,13 @@ def test_split_summaries_are_merged_even_below_character_budget(tmp_path, monkey
         async def run(self, prompt, **kwargs):
             prompts.append(prompt)
             if len(prompts) == 1:
-                raise RuntimeError("context window exceeded")
+                raise ModelHTTPError(400, "test", {"type": "invalid_request_error", "code": "context_length_exceeded"})
             outputs = {2: "Earlier: read the specification.",
                        3: "Later: specification read; write tests.",
                        4: "Specification read; next write tests."}
             return SimpleNamespace(output=outputs[len(prompts)])
 
-    monkeypatch.setattr(pm_coder, "build_summary_agent", lambda settings, session=None: SummaryAgent())
+    monkeypatch.setattr(pm_coder, "build_summary_agent", lambda settings, session=None: SummaryAgent(settings))
     settings = pm_coder.build_settings(cwd=tmp_path, model="test", context_window=96_000)
     result = asyncio.run(pm_coder.summarize_text(settings, "history " * 10000))
     assert result == "Specification read; next write tests."

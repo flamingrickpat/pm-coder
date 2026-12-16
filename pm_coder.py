@@ -2819,7 +2819,21 @@ CONTEXT_RECOVERY_PROMPT = (
     "changes and return the required result when done."
 )
 
+# These identify an oversized prompt even when the endpoint labels every
+# HTTP 400 as invalid_request_error. Bare "max_tokens" or "exceeded" can
+# also describe a bad setting or a tool count limit.
+PROMPT_OVERFLOW_MARKERS = (
+    "context_length_exceeded",
+    "context length exceeded",
+    "context window exceeded",
+    "maximum context length",
+    "exceeds the context",
+    "exceeded the context",
+    "exceeds the available context",
+    "prompt is too long",
+)
 CONTEXT_MARKERS = (
+    *PROMPT_OVERFLOW_MARKERS,
     "token limit",
     "context limit",
     "context window",
@@ -2827,11 +2841,7 @@ CONTEXT_MARKERS = (
     "context size",
     "context full",
     "maximum context",
-    "exceeds the context",
-    "exceeded the context",
-    "exceeds the available context",
     "available context",
-    "prompt is too long",
     "too many tokens",
     "reduce prompt",
     "exceeded",
@@ -2913,6 +2923,8 @@ CONFIG_FAILURE_MARKERS = (
     "unknown model",
     "invalid model",
     "no such model",
+)
+INVALID_REQUEST_MARKERS = (
     "invalid_request_error",
     "invalid request",
 )
@@ -2940,14 +2952,18 @@ def http_status(exc: BaseException) -> int | None:
 
 
 def is_permanent_failure(exc: BaseException) -> bool:
-    """True when retrying the identical request cannot change the outcome."""
+    """Surface terminal faults while letting context recovery shrink the request."""
     if http_status(exc) in PERMANENT_FAILURE_STATUS:
         return True
     text = error_text(exc)
-    return _mentions_missing_model(text) or any(
+    if _mentions_missing_model(text) or any(
         marker in text
         for marker in (*AUTH_FAILURE_MARKERS, *QUOTA_FAILURE_MARKERS, *CONFIG_FAILURE_MARKERS)
-    )
+    ):
+        return True
+    if not any(marker in text for marker in INVALID_REQUEST_MARKERS):
+        return False
+    return not (is_context_failure(exc) and any(marker in text for marker in PROMPT_OVERFLOW_MARKERS))
 
 
 # pydantic-ai feeds a tool's validation error back to the model as a retry
